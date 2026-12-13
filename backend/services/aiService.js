@@ -5,7 +5,7 @@ const USE_MOCK = process.env.USE_MOCK_AI === 'true';
 const NVIDIA_KEY = process.env.NVIDIA_API_KEY?.startsWith('nvapi-') ? process.env.NVIDIA_API_KEY : null;
 const NVIDIA_KEY_2 = process.env.NVIDIA_API_KEY_2?.startsWith('nvapi-') ? process.env.NVIDIA_API_KEY_2 : null;
 const rawModel = process.env.NVIDIA_MODEL || 'minimaxai/minimax-m3.1-flash';
-const rawModelEval = process.env.NVIDIA_MODEL_EVAL || 'z-ai/glm-5.3-flash';
+const rawModelEval = process.env.NVIDIA_MODEL_EVAL || 'nvidia/nemotron-3.5-lightning-30b-a3b';
 
 function normalizeModel(modelName) {
   if (!modelName) return 'minimaxai/minimax-m3.1-flash';
@@ -16,9 +16,9 @@ const NVIDIA_MODEL = normalizeModel(rawModel);
 // Ensure eval uses a different model than question generation when not explicitly separated
 let NVIDIA_MODEL_EVAL = normalizeModel(rawModelEval);
 if (NVIDIA_MODEL_EVAL === NVIDIA_MODEL) {
-  NVIDIA_MODEL_EVAL = NVIDIA_MODEL === 'z-ai/glm-5.3-flash'
+  NVIDIA_MODEL_EVAL = NVIDIA_MODEL === 'nvidia/nemotron-3.5-lightning-30b-a3b'
     ? 'minimaxai/minimax-m3.1-flash'
-    : 'z-ai/glm-5.3-flash';
+    : 'nvidia/nemotron-3.5-lightning-30b-a3b';
 }
 
 const hasRealAI = () => !USE_MOCK && !!NVIDIA_KEY;
@@ -53,14 +53,14 @@ const CHAT_PRIORITY_PATTERNS = [
 
 const PREFERRED_FALLBACKS = [
   'minimaxai/minimax-m3.1-flash',
-  'z-ai/glm-5.3-flash',
   'nvidia/nemotron-3.5-lightning-30b-a3b',
+  'mistralai/mistral-large-4-1t-a52b',
   'nvidia/nemotron-3.5-bolt-e4b',
+  'moonshotai/kimi-k3.1-pro',
   'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
   'nvidia/nemotron-3.5-super-vl-120b-a12b',
   'nvidia/nemotron-3-ultra-550b-a55b',
-  'mistralai/mistral-large-4-1t-a52b',
-  'moonshotai/kimi-k3.1-pro',
+  'z-ai/glm-5.3-flash',
 ];
 
 async function getNvidiaCandidateModels(apiKey, primaryModel) {
@@ -114,7 +114,7 @@ async function postNvidiaCompletion(messages, apiKey, model, retries = 2, maxTok
           stream: false,
         },
         {
-          timeout: 30000,
+          timeout: 20000,
           headers: {
             Authorization: `Bearer ${apiKey}`,
             'Content-Type': 'application/json',
@@ -175,9 +175,10 @@ async function callNvidia(messages, apiKey, model, retries = 2, maxTokens = 150,
     } catch (err) {
       lastErr = err;
       const status = err.response?.status;
-      if (status === 429) {
-        // Rate limited on this model right now — try another active model without blacklisting it
-        console.warn(`⚠️ NVIDIA [${role}] rate-limited (429) on "${candidate}", rotating to next active model...`);
+      const isTimeout = err.code === 'ECONNABORTED' || (err.message || '').includes('timeout');
+      if (status === 429 || isTimeout) {
+        // Rate limited or timed out on this model — rotate to another active model without blacklisting it
+        console.warn(`⚠️ NVIDIA [${role}] ${isTimeout ? 'timeout' : 'rate-limited (429)'} on "${candidate}", rotating to next active model...`);
         continue;
       }
       if (status === 410 || status === 404 || status === 403 || status === 400 || status === 422) {
@@ -197,20 +198,20 @@ async function callNvidia(messages, apiKey, model, retries = 2, maxTokens = 150,
 // ─── AI caller for QUESTION GENERATION (NVIDIA NIM only) ─────────────────────
 async function callAIForQuestion(messages) {
   if (!NVIDIA_KEY) throw new Error('No NVIDIA_API_KEY configured');
-  return callNvidia(messages, NVIDIA_KEY, NVIDIA_MODEL, 2, 150, 'question');
+  return callNvidia(messages, NVIDIA_KEY, NVIDIA_MODEL, 1, 150, 'question');
 }
 
 // ─── AI caller for EVALUATION (NVIDIA NIM only) ──────────────────────────────
 async function callAIForEval(messages, _plainPrompt, maxTokens = 500) {
   if (NVIDIA_KEY_2) {
     try {
-      return await callNvidia(messages, NVIDIA_KEY_2, NVIDIA_MODEL_EVAL, 2, maxTokens, 'eval');
+      return await callNvidia(messages, NVIDIA_KEY_2, NVIDIA_MODEL_EVAL, 1, maxTokens, 'eval');
     } catch (err) {
       console.warn('⚠️ NVIDIA_KEY_2 evaluation failed. Falling back to NVIDIA_KEY:', err.message);
     }
   }
   if (!NVIDIA_KEY) throw new Error('No NVIDIA_API_KEY configured');
-  return callNvidia(messages, NVIDIA_KEY, NVIDIA_MODEL_EVAL, 2, maxTokens, 'eval');
+  return callNvidia(messages, NVIDIA_KEY, NVIDIA_MODEL_EVAL, 1, maxTokens, 'eval');
 }
 
 // ─── Question Generation ──────────────────────────────────────────────────
