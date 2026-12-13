@@ -36,7 +36,13 @@ let lastNvidiaFetch = 0;
 
 const NON_CHAT_PATTERNS = [
   'embed', 'rerank', 'reward', 'guard', 'safety',
-  'parse', 'clip', 'detector', 'translate', 'deplot', 'kosmos'
+  'parse', 'clip', 'detector', 'translate', 'deplot', 'kosmos',
+  'gliner', 'starcoder', 'bge', 'retriever'
+];
+
+const CHAT_PRIORITY_PATTERNS = [
+  'instruct', '-it', 'chat', 'flash', 'llama', 'nemotron',
+  'mistral', 'gemma', 'deepseek', 'qwen', 'gpt-oss'
 ];
 
 const PREFERRED_FALLBACKS = [
@@ -66,9 +72,14 @@ async function getNvidiaCandidateModels(apiKey, primaryModel) {
         return !NON_CHAT_PATTERNS.some(p => lower.includes(p));
       });
       if (chatIds.length > 0) {
+        chatIds.sort((a, b) => {
+          const aScore = CHAT_PRIORITY_PATTERNS.some(p => a.toLowerCase().includes(p)) ? 0 : 1;
+          const bScore = CHAT_PRIORITY_PATTERNS.some(p => b.toLowerCase().includes(p)) ? 0 : 1;
+          return aScore - bScore;
+        });
         cachedNvidiaModels = chatIds;
         lastNvidiaFetch = now;
-        console.log(`📋 NVIDIA NIM live catalog loaded (${chatIds.length} chat models)`);
+        console.log(`📋 NVIDIA NIM live catalog loaded (${chatIds.length} models): ${chatIds.join(', ')}`);
       }
     } catch (err) {
       console.warn('⚠️ Could not fetch NVIDIA /v1/models:', err.response?.status || err.message);
@@ -126,8 +137,7 @@ async function callNvidia(messages, apiKey, model, retries = 2, maxTokens = 150)
   const startModel = cachedWorking || requestedModel;
 
   const candidates = await getNvidiaCandidateModels(key, startModel);
-  // Limit fallback attempts per request so we don't hang forever if the key itself is blocked
-  const maxAttempts = Math.min(candidates.length, 10);
+  const maxAttempts = Math.min(candidates.length, 25);
 
   let lastErr;
   for (let i = 0; i < maxAttempts; i++) {
@@ -142,7 +152,7 @@ async function callNvidia(messages, apiKey, model, retries = 2, maxTokens = 150)
     } catch (err) {
       lastErr = err;
       const status = err.response?.status;
-      if (status === 410 || status === 404 || status === 403) {
+      if (status === 410 || status === 404 || status === 403 || status === 400 || status === 422) {
         retiredOrBlockedModels.add(candidate);
         if (workingModelCache.get(requestedModel) === candidate) {
           workingModelCache.delete(requestedModel);
