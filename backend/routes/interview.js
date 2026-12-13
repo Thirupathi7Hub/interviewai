@@ -297,8 +297,8 @@ Score guide: 85-100=very confident & relaxed, 65-84=reasonably confident, 45-64=
     const response = await axios.post(
       'https://integrate.api.nvidia.com/v1/chat/completions',
       {
-        // llama-3.2-11b-vision: fast (2-4s), purpose-built for image understanding
-        model: 'meta/llama-3.2-11b-vision-instruct',
+        // Use configured vision model or active 90b vision model
+        model: process.env.NVIDIA_VISION_MODEL || 'meta/llama-3.2-90b-vision-instruct',
         messages: [{
           role: 'user',
           content: [

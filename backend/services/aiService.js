@@ -4,11 +4,11 @@ import { generateQuestion as mockQuestion, evaluateAnswer as mockEvaluate } from
 const USE_MOCK = process.env.USE_MOCK_AI === 'true';
 const NVIDIA_KEY = process.env.NVIDIA_API_KEY?.startsWith('nvapi-') ? process.env.NVIDIA_API_KEY : null;
 const NVIDIA_KEY_2 = process.env.NVIDIA_API_KEY_2?.startsWith('nvapi-') ? process.env.NVIDIA_API_KEY_2 : null;
-const rawModel = process.env.NVIDIA_MODEL || 'meta/llama-3.2-11b-vision-instruct';
-const rawModelEval = process.env.NVIDIA_MODEL_EVAL || process.env.NVIDIA_MODEL || 'meta/llama-3.2-11b-vision-instruct';
+const rawModel = process.env.NVIDIA_MODEL || 'nvidia/llama-3.1-nemotron-70b-instruct';
+const rawModelEval = process.env.NVIDIA_MODEL_EVAL || process.env.NVIDIA_MODEL || 'nvidia/llama-3.1-nemotron-70b-instruct';
 
 function normalizeModel(modelName) {
-  if (!modelName) return 'meta/llama-3.2-11b-vision-instruct';
+  if (!modelName) return 'nvidia/llama-3.1-nemotron-70b-instruct';
   return modelName.trim();
 }
 
@@ -28,16 +28,70 @@ if (NVIDIA_KEY) {
   console.log('🤖 AI Engine: Mock (no valid NVIDIA_API_KEY found)');
 }
 
-// ─── NVIDIA NIM caller (with retry, accepts explicit key and model) ──────────
-async function callNvidia(messages, apiKey, model, retries = 2, maxTokens = 150) {
-  const key = apiKey || NVIDIA_KEY;
-  const selectedModel = model || NVIDIA_MODEL;
+// ─── NVIDIA NIM Dynamic Model Discovery & Auto-Fallback ─────────────────────
+const retiredOrBlockedModels = new Set();
+const workingModelCache = new Map(); // requestedModel -> confirmedWorkingModel
+let cachedNvidiaModels = null;
+let lastNvidiaFetch = 0;
+
+const NON_CHAT_PATTERNS = [
+  'embed', 'rerank', 'reward', 'guard', 'safety',
+  'parse', 'clip', 'detector', 'translate', 'deplot', 'kosmos'
+];
+
+const PREFERRED_FALLBACKS = [
+  'nvidia/llama-3.1-nemotron-70b-instruct',
+  'nvidia/llama-3.1-nemotron-51b-instruct',
+  'nvidia/llama-3.3-nemotron-super-49b-v1',
+  'deepseek-ai/deepseek-v4.1-flash',
+  'google/gemma-3-12b-it',
+  'google/gemma-4-31b-it',
+  'mistralai/mistral-large-2-instruct',
+  'mistralai/mistral-7b-instruct-v0.3',
+  'openai/gpt-oss-20b',
+  'meta/llama-3.2-90b-vision-instruct',
+];
+
+async function getNvidiaCandidateModels(apiKey, primaryModel) {
+  const now = Date.now();
+  if (!cachedNvidiaModels || (now - lastNvidiaFetch > 600000)) {
+    try {
+      const res = await axios.get('https://integrate.api.nvidia.com/v1/models', {
+        headers: { Authorization: `Bearer ${apiKey}` },
+        timeout: 8000,
+      });
+      const allIds = (res.data?.data || []).map(m => m.id).filter(Boolean);
+      const chatIds = allIds.filter(id => {
+        const lower = id.toLowerCase();
+        return !NON_CHAT_PATTERNS.some(p => lower.includes(p));
+      });
+      if (chatIds.length > 0) {
+        cachedNvidiaModels = chatIds;
+        lastNvidiaFetch = now;
+        console.log(`📋 NVIDIA NIM live catalog loaded (${chatIds.length} chat models)`);
+      }
+    } catch (err) {
+      console.warn('⚠️ Could not fetch NVIDIA /v1/models:', err.response?.status || err.message);
+    }
+  }
+
+  const catalog = cachedNvidiaModels || [];
+  const ordered = [
+    primaryModel,
+    ...PREFERRED_FALLBACKS.filter(m => catalog.length === 0 || catalog.includes(m)),
+    ...catalog.filter(m => m !== primaryModel && !PREFERRED_FALLBACKS.includes(m)),
+  ];
+
+  return [...new Set(ordered)].filter(m => m && !retiredOrBlockedModels.has(m));
+}
+
+async function postNvidiaCompletion(messages, apiKey, model, retries = 2, maxTokens = 150) {
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
       const res = await axios.post(
         'https://integrate.api.nvidia.com/v1/chat/completions',
         {
-          model: selectedModel,
+          model,
           messages,
           temperature: 0.7,
           max_tokens: maxTokens,
@@ -46,7 +100,7 @@ async function callNvidia(messages, apiKey, model, retries = 2, maxTokens = 150)
         {
           timeout: 30000,
           headers: {
-            Authorization: `Bearer ${key}`,
+            Authorization: `Bearer ${apiKey}`,
             'Content-Type': 'application/json',
           },
         }
@@ -55,13 +109,51 @@ async function callNvidia(messages, apiKey, model, retries = 2, maxTokens = 150)
     } catch (err) {
       const isTimeout = err.code === 'ECONNABORTED' || err.message.includes('timeout');
       if (attempt < retries && isTimeout) {
-        console.warn(`⏱ NVIDIA timeout (attempt ${attempt + 1}/${retries + 1}) — retrying...`);
+        console.warn(`⏱ NVIDIA timeout on ${model} (attempt ${attempt + 1}/${retries + 1}) — retrying...`);
         await new Promise(r => setTimeout(r, 1500 * (attempt + 1)));
         continue;
       }
       throw err;
     }
   }
+}
+
+// ─── NVIDIA NIM caller (with auto-fallback on 410 EOL / 404 / 403) ──────────
+async function callNvidia(messages, apiKey, model, retries = 2, maxTokens = 150) {
+  const key = apiKey || NVIDIA_KEY;
+  const requestedModel = model || NVIDIA_MODEL;
+  const cachedWorking = workingModelCache.get(requestedModel);
+  const startModel = cachedWorking || requestedModel;
+
+  const candidates = await getNvidiaCandidateModels(key, startModel);
+  // Limit fallback attempts per request so we don't hang forever if the key itself is blocked
+  const maxAttempts = Math.min(candidates.length, 10);
+
+  let lastErr;
+  for (let i = 0; i < maxAttempts; i++) {
+    const candidate = candidates[i];
+    try {
+      const content = await postNvidiaCompletion(messages, key, candidate, retries, maxTokens);
+      if (candidate !== requestedModel && workingModelCache.get(requestedModel) !== candidate) {
+        console.log(`✅ NVIDIA auto-switched from "${requestedModel}" to active model "${candidate}"`);
+      }
+      workingModelCache.set(requestedModel, candidate);
+      return content;
+    } catch (err) {
+      lastErr = err;
+      const status = err.response?.status;
+      if (status === 410 || status === 404 || status === 403) {
+        retiredOrBlockedModels.add(candidate);
+        if (workingModelCache.get(requestedModel) === candidate) {
+          workingModelCache.delete(requestedModel);
+        }
+        console.warn(`⚠️ NVIDIA model "${candidate}" unavailable (HTTP ${status}), trying next active model...`);
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr || new Error('No working NVIDIA NIM model found for this API key');
 }
 
 // ─── AI caller for QUESTION GENERATION (NVIDIA NIM only) ─────────────────────
