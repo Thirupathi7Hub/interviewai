@@ -273,8 +273,11 @@ router.get('/:id', authMiddleware, async (req, res) => {
   }
 });
 
+let workingVisionModel = null;
+const retiredVisionModels = new Set();
+
 // ─── POST /api/interview/face-confidence ──────────────────────────────────────
-// Analyzes a webcam frame using NVIDIA llama-3.2-vision model.
+// Analyzes a webcam frame using active NVIDIA NIM vision models.
 // Returns AI-powered confidence score, emotion, and insight.
 router.post('/face-confidence', authMiddleware, async (req, res) => {
   try {
@@ -294,30 +297,57 @@ router.post('/face-confidence', authMiddleware, async (req, res) => {
 Score guide: 85-100=very confident & relaxed, 65-84=reasonably confident, 45-64=some anxiety, 0-44=high stress or no face.`;
 
     const { default: axios } = await import('axios');
-    const response = await axios.post(
-      'https://integrate.api.nvidia.com/v1/chat/completions',
-      {
-        // Use configured vision model or active 90b vision model
-        model: process.env.NVIDIA_VISION_MODEL || 'meta/llama-3.2-90b-vision-instruct',
-        messages: [{
-          role: 'user',
-          content: [
-            { type: 'text', text: prompt },
-            { type: 'image_url', image_url: { url: imageBase64 } },
-          ],
-        }],
-        temperature: 0.1,
-        max_tokens: 180,
-        stream: false,
-      },
-      {
-        timeout: 12000,
-        headers: {
-          Authorization: `Bearer ${NVIDIA_KEY}`,
-          'Content-Type': 'application/json',
-        },
+    const visionCandidates = [
+      workingVisionModel,
+      process.env.NVIDIA_VISION_MODEL,
+      'nvidia/nemotron-3.5-super-vl-120b-a12b',
+      'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+      'mistralai/mistral-large-4-1t-a52b',
+    ].filter((m, idx, arr) => m && arr.indexOf(m) === idx && !retiredVisionModels.has(m));
+
+    let response;
+    let lastErr;
+    for (const model of visionCandidates) {
+      try {
+        response = await axios.post(
+          'https://integrate.api.nvidia.com/v1/chat/completions',
+          {
+            model,
+            messages: [{
+              role: 'user',
+              content: [
+                { type: 'text', text: prompt },
+                { type: 'image_url', image_url: { url: imageBase64 } },
+              ],
+            }],
+            temperature: 0.1,
+            max_tokens: 180,
+            stream: false,
+          },
+          {
+            timeout: 12000,
+            headers: {
+              Authorization: `Bearer ${NVIDIA_KEY}`,
+              'Content-Type': 'application/json',
+            },
+          }
+        );
+        workingVisionModel = model;
+        break;
+      } catch (err) {
+        lastErr = err;
+        const status = err.response?.status;
+        if (status === 410 || status === 404 || status === 403 || status === 400 || status === 422) {
+          retiredVisionModels.add(model);
+          if (workingVisionModel === model) workingVisionModel = null;
+          console.warn(`⚠️ Vision model "${model}" unavailable (HTTP ${status}), trying next...`);
+          continue;
+        }
+        throw err;
       }
-    );
+    }
+
+    if (!response) throw lastErr || new Error('No working NVIDIA vision model available');
 
     const raw = response.data.choices[0].message.content || '';
 
