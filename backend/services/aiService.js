@@ -4,36 +4,28 @@ import { generateQuestion as mockQuestion, evaluateAnswer as mockEvaluate } from
 const USE_MOCK = process.env.USE_MOCK_AI === 'true';
 const NVIDIA_KEY = process.env.NVIDIA_API_KEY?.startsWith('nvapi-') ? process.env.NVIDIA_API_KEY : null;
 const NVIDIA_KEY_2 = process.env.NVIDIA_API_KEY_2?.startsWith('nvapi-') ? process.env.NVIDIA_API_KEY_2 : null;
-const GROQ_KEY = process.env.GROQ_API_KEY?.startsWith('gsk_') ? process.env.GROQ_API_KEY : null;
-const OPENAI_KEY = process.env.OPENAI_API_KEY?.startsWith('sk-') ? process.env.OPENAI_API_KEY : null;
-const GEMINI_KEY = (process.env.GEMINI_API_KEY?.startsWith('AI') || process.env.GEMINI_API_KEY?.length > 15) ? process.env.GEMINI_API_KEY : null;
-const MODEL = process.env.OPENAI_MODEL || 'gpt-4o-mini';
-const GROQ_MODEL = process.env.GROQ_MODEL || 'llama-3.1-8b-instant';
-const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-1.5-flash';
 const rawModel = process.env.NVIDIA_MODEL || 'meta/llama-3.2-11b-vision-instruct';
 const rawModelEval = process.env.NVIDIA_MODEL_EVAL || process.env.NVIDIA_MODEL || 'meta/llama-3.2-11b-vision-instruct';
 
 function normalizeModel(modelName) {
   if (!modelName) return 'meta/llama-3.2-11b-vision-instruct';
-  // Respect the explicitly configured model from .env
   return modelName.trim();
 }
 
 const NVIDIA_MODEL = normalizeModel(rawModel);
 const NVIDIA_MODEL_EVAL = normalizeModel(rawModelEval);
 
-const hasRealAI = () => !USE_MOCK && !!(GROQ_KEY || GEMINI_KEY || OPENAI_KEY);
+const hasRealAI = () => !USE_MOCK && !!NVIDIA_KEY;
 
-console.log('🤖 AI Engines Configured:');
-console.log(`   ❓ Question Engine   : ${GROQ_KEY ? `✅ Groq Cloud (${GROQ_MODEL})` : '❌ Groq not configured'}`);
-console.log(`   📝 Validation Engine : ${GEMINI_KEY ? `✅ Google Gemini (${GEMINI_MODEL})` : '❌ Gemini not configured'}`);
-if (OPENAI_KEY) console.log(`   *  Backup Engine     : ✅ OpenAI (${MODEL})`);
-console.log(`   🛡️ Fallback Mode     : Mock AI (USE_MOCK_AI=${USE_MOCK})`);
-
-if (GROQ_KEY) {
-  getAvailableGroqModels().then(m => {
-    console.log(`   ⚡ Groq live models synced (${m.length}):`, m.slice(0, 4).join(', '));
-  }).catch(() => {});
+if (NVIDIA_KEY) {
+  console.log(`🤖 Q-Engine  : NVIDIA NIM (${NVIDIA_MODEL}) [key-1]`);
+  if (NVIDIA_KEY_2) {
+    console.log(`🤖 Eval-Engine: NVIDIA NIM (${NVIDIA_MODEL_EVAL}) [key-2]`);
+  } else {
+    console.log(`🤖 Eval-Engine: NVIDIA NIM (${NVIDIA_MODEL_EVAL}) [key-1]`);
+  }
+} else {
+  console.log('🤖 AI Engine: Mock (no valid NVIDIA_API_KEY found)');
 }
 
 // ─── NVIDIA NIM caller (with retry, accepts explicit key and model) ──────────
@@ -72,196 +64,23 @@ async function callNvidia(messages, apiKey, model, retries = 2, maxTokens = 150)
   }
 }
 
-// ─── OpenAI ─────────────────────────────────────────────────────────────────
-async function callOpenAI(messages, maxTokens = 600) {
-  const res = await axios.post(
-    'https://api.openai.com/v1/chat/completions',
-    { model: MODEL, messages, temperature: 0.7, max_tokens: maxTokens },
-    { headers: { Authorization: `Bearer ${OPENAI_KEY}`, 'Content-Type': 'application/json' } }
-  );
-  return res.data.choices[0].message.content;
+// ─── AI caller for QUESTION GENERATION (NVIDIA NIM only) ─────────────────────
+async function callAIForQuestion(messages) {
+  if (!NVIDIA_KEY) throw new Error('No NVIDIA_API_KEY configured');
+  return callNvidia(messages, NVIDIA_KEY, NVIDIA_MODEL, 2, 150);
 }
 
-// ─── Groq (Dynamic Model Discovery + Auto Fallback) ─────────────────────────
-let cachedGroqModels = null;
-let lastGroqModelFetch = 0;
-
-async function getAvailableGroqModels() {
-  const now = Date.now();
-  if (cachedGroqModels && cachedGroqModels.length > 0 && (now - lastGroqModelFetch < 300000)) {
-    return cachedGroqModels;
-  }
-
-  try {
-    const res = await axios.get('https://api.groq.com/openai/v1/models', {
-      headers: { Authorization: `Bearer ${GROQ_KEY}` },
-      timeout: 6000,
-    });
-    const allModels = res.data?.data?.map(m => m.id) || [];
-    console.log('📋 Groq available models on this key:', allModels);
-
-    // Filter for text generation / chat models
-    const chatModels = allModels.filter(id =>
-      !id.includes('whisper') &&
-      !id.includes('guard') &&
-      !id.includes('safeguard')
-    );
-
-    if (chatModels.length > 0) {
-      cachedGroqModels = chatModels;
-      lastGroqModelFetch = now;
-      return chatModels;
-    }
-  } catch (err) {
-    console.warn('⚠️ Could not fetch Groq /v1/models list:', err.response?.data?.error?.message || err.message);
-  }
-
-  // Fallback defaults if list fetch fails
-  return [
-    GROQ_MODEL,
-    'llama-3.1-8b-instant',
-    'llama-3.3-70b-versatile',
-    'qwen-2.5-32b',
-    'gemma2-9b-it',
-  ].filter(Boolean);
-}
-
-async function callGroq(messages, maxTokens = 600) {
-  const available = await getAvailableGroqModels();
-
-  // Try configured GROQ_MODEL first if in available list, then try all remaining active models
-  const orderedModels = [
-    ...(available.includes(GROQ_MODEL) ? [GROQ_MODEL] : []),
-    ...available.filter(m => m !== GROQ_MODEL),
-  ];
-
-  let lastErr;
-  for (const model of orderedModels) {
+// ─── AI caller for EVALUATION (NVIDIA NIM only) ──────────────────────────────
+async function callAIForEval(messages, _plainPrompt, maxTokens = 500) {
+  if (NVIDIA_KEY_2) {
     try {
-      const res = await axios.post(
-        'https://api.groq.com/openai/v1/chat/completions',
-        { model, messages, temperature: 0.7, max_tokens: maxTokens },
-        { headers: { Authorization: `Bearer ${GROQ_KEY}`, 'Content-Type': 'application/json' } }
-      );
-      return res.data.choices[0].message.content;
+      return await callNvidia(messages, NVIDIA_KEY_2, NVIDIA_MODEL_EVAL, 2, maxTokens);
     } catch (err) {
-      lastErr = err;
-      const errCode = err.response?.data?.error?.code;
-      const errMsg = err.response?.data?.error?.message || err.message || '';
-      const isModelIssue =
-        errCode === 'model_not_found' ||
-        errCode === 'model_decommissioned' ||
-        err.response?.status === 404 ||
-        (err.response?.status === 400 && errMsg.toLowerCase().includes('model'));
-
-      if (isModelIssue) {
-        console.warn(`⚠️ Groq model "${model}" issue (${errCode || errMsg}), trying next model...`);
-        continue;
-      }
-      throw err;
+      console.warn('⚠️ NVIDIA_KEY_2 evaluation failed. Falling back to NVIDIA_KEY:', err.message);
     }
   }
-  throw lastErr;
-}
-
-// ─── Gemini ──────────────────────────────────────────────────────────────────
-async function callGemini(prompt, maxTokens = 600) {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_KEY}`;
-  const res = await axios.post(url, {
-    contents: [{ parts: [{ text: prompt }] }],
-    generationConfig: { maxOutputTokens: maxTokens, temperature: 0.7 },
-  });
-  return res.data.candidates[0].content.parts[0].text;
-}
-
-// ─── AI caller for QUESTION GENERATION (Primary: Groq → Fallback: Gemini → Mock) ─
-async function callAIForQuestion(messages, plainPrompt) {
-  // 1. Primary Engine: Groq Cloud (Ultra-fast Meta Llama questions)
-  if (GROQ_KEY) {
-    try {
-      const q = await callGroq(messages, 150);
-      if (q && q.trim()) {
-        console.log('✨ [Groq] Question generated');
-        return q;
-      }
-    } catch (err) {
-      console.warn(`⚠️ [Groq Question Failed] ${err.response?.data?.error?.message || err.message} → Trying fallback (Gemini)...`);
-    }
-  }
-
-  // 2. Fallback Engine: Google Gemini
-  if (GEMINI_KEY) {
-    try {
-      const prompt = plainPrompt || messages.map(m => `${m.role.toUpperCase()}: ${m.content}`).join('\n\n');
-      const q = await callGemini(prompt, 150);
-      if (q && q.trim()) {
-        console.log('✨ [Gemini Backup] Question generated');
-        return q;
-      }
-    } catch (err) {
-      console.warn(`⚠️ [Gemini Question Failed] ${err.response?.data?.error?.message || err.message} → Falling back to Mock.`);
-    }
-  }
-
-  // 3. Backup Engine: OpenAI (if configured)
-  if (OPENAI_KEY) {
-    try {
-      const q = await callOpenAI(messages, 150);
-      if (q && q.trim()) {
-        console.log('✨ [OpenAI Backup] Question generated');
-        return q;
-      }
-    } catch (err) {
-      console.warn(`⚠️ [OpenAI Question Failed] ${err.message}`);
-    }
-  }
-
-  throw new Error('No AI provider available for question generation. Falling back to Mock.');
-}
-
-// ─── AI caller for EVALUATION / VALIDATION (Primary: Gemini → Fallback: Groq → Mock) ─
-async function callAIForEval(messages, plainPrompt, maxTokens = 500) {
-  // 1. Primary Engine: Google Gemini (Structured & rigorous evaluation)
-  if (GEMINI_KEY) {
-    try {
-      const prompt = plainPrompt || messages.map(m => `${m.role.toUpperCase()}: ${m.content}`).join('\n\n');
-      const res = await callGemini(prompt, maxTokens);
-      if (res && res.trim()) {
-        console.log('✨ [Gemini] Answer evaluated');
-        return res;
-      }
-    } catch (err) {
-      console.warn(`⚠️ [Gemini Eval Failed] ${err.response?.data?.error?.message || err.message} → Trying fallback (Groq)...`);
-    }
-  }
-
-  // 2. Fallback Engine: Groq Cloud
-  if (GROQ_KEY) {
-    try {
-      const res = await callGroq(messages, maxTokens);
-      if (res && res.trim()) {
-        console.log('✨ [Groq Backup] Answer evaluated');
-        return res;
-      }
-    } catch (err) {
-      console.warn(`⚠️ [Groq Eval Failed] ${err.response?.data?.error?.message || err.message} → Falling back to Mock.`);
-    }
-  }
-
-  // 3. Backup Engine: OpenAI (if configured)
-  if (OPENAI_KEY) {
-    try {
-      const res = await callOpenAI(messages, maxTokens);
-      if (res && res.trim()) {
-        console.log('✨ [OpenAI Backup] Answer evaluated');
-        return res;
-      }
-    } catch (err) {
-      console.warn(`⚠️ [OpenAI Eval Failed] ${err.message}`);
-    }
-  }
-
-  throw new Error('No AI provider available for answer evaluation. Falling back to Mock.');
+  if (!NVIDIA_KEY) throw new Error('No NVIDIA_API_KEY configured');
+  return callNvidia(messages, NVIDIA_KEY, NVIDIA_MODEL_EVAL, 2, maxTokens);
 }
 
 // ─── Question Generation ──────────────────────────────────────────────────
