@@ -52,15 +52,17 @@ const CHAT_PRIORITY_PATTERNS = [
 ];
 
 const PREFERRED_FALLBACKS = [
-  'minimaxai/minimax-m3.1-flash',
-  'nvidia/nemotron-3.5-lightning-30b-a3b',
-  'mistralai/mistral-large-4-1t-a52b',
+  'google/gemma-3-12b-it',
+  'google/gemma-3-4b-it',
+  'qwen/qwen4-35b-a3b',
   'nvidia/nemotron-3.5-bolt-e4b',
-  'moonshotai/kimi-k3.1-pro',
-  'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
-  'nvidia/nemotron-3.5-super-vl-120b-a12b',
-  'nvidia/nemotron-3-ultra-550b-a55b',
+  'nvidia/nemotron-3.5-lightning-30b-a3b',
+  'minimaxai/minimax-m3.1-flash',
   'z-ai/glm-5.3-flash',
+  'moonshotai/kimi-k3.1-pro',
+  'nvidia/nemotron-3.5-super-vl-120b-a12b',
+  'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+  'nvidia/nemotron-3-ultra-550b-a55b',
 ];
 
 async function getNvidiaCandidateModels(apiKey, primaryModel) {
@@ -101,7 +103,21 @@ async function getNvidiaCandidateModels(apiKey, primaryModel) {
   return [...new Set(ordered)].filter(m => m && !retiredOrBlockedModels.has(m));
 }
 
-async function postNvidiaCompletion(messages, apiKey, model, retries = 2, maxTokens = 150) {
+function extractMessageContent(choice) {
+  const raw = choice?.message?.content;
+  let text = '';
+  if (typeof raw === 'string') {
+    text = raw;
+  } else if (Array.isArray(raw)) {
+    text = raw
+      .map(part => (typeof part === 'string' ? part : part?.text || ''))
+      .join('');
+  }
+  // Strip inline thinking blocks emitted by reasoning models
+  return text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+}
+
+async function postNvidiaCompletion(messages, apiKey, model, retries = 0, maxTokens = 1024, timeoutMs = 20000) {
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
       const res = await axios.post(
@@ -114,16 +130,27 @@ async function postNvidiaCompletion(messages, apiKey, model, retries = 2, maxTok
           stream: false,
         },
         {
-          timeout: 20000,
+          timeout: timeoutMs,
           headers: {
             Authorization: `Bearer ${apiKey}`,
             'Content-Type': 'application/json',
           },
         }
       );
-      return res.data.choices[0].message.content;
+      const choice = res.data?.choices?.[0];
+      const content = extractMessageContent(choice);
+      if (!content) {
+        const finishReason = choice?.finish_reason || 'unknown';
+        const hasReasoning = Boolean(choice?.message?.reasoning_content || choice?.message?.reasoning);
+        const emptyErr = new Error(
+          `Empty content from "${model}" (finish_reason=${finishReason}, has_reasoning=${hasReasoning})`
+        );
+        emptyErr.isEmptyContent = true;
+        throw emptyErr;
+      }
+      return content;
     } catch (err) {
-      const isTimeout = err.code === 'ECONNABORTED' || err.message.includes('timeout');
+      const isTimeout = err.code === 'ECONNABORTED' || (err.message || '').includes('timeout');
       if (attempt < retries && isTimeout) {
         console.warn(`⏱ NVIDIA timeout on ${model} (attempt ${attempt + 1}/${retries + 1}) — retrying...`);
         await new Promise(r => setTimeout(r, 1500 * (attempt + 1)));
@@ -134,8 +161,8 @@ async function postNvidiaCompletion(messages, apiKey, model, retries = 2, maxTok
   }
 }
 
-// ─── NVIDIA NIM caller (with auto-fallback on 410/404/403/400/422/429) ───────
-async function callNvidia(messages, apiKey, model, retries = 2, maxTokens = 150, role = 'question') {
+// ─── NVIDIA NIM caller (with auto-fallback on 410/404/403/400/422/429/empty) ─
+async function callNvidia(messages, apiKey, model, retries = 0, maxTokens = 1024, role = 'question', timeoutMs = 20000) {
   const key = apiKey || NVIDIA_KEY;
   const requestedModel = model || NVIDIA_MODEL;
   const cacheKey = `${role}:${requestedModel}`;
@@ -166,7 +193,7 @@ async function callNvidia(messages, apiKey, model, retries = 2, maxTokens = 150,
   for (let i = 0; i < maxAttempts; i++) {
     const candidate = candidates[i];
     try {
-      const content = await postNvidiaCompletion(messages, key, candidate, retries, maxTokens);
+      const content = await postNvidiaCompletion(messages, key, candidate, retries, maxTokens, timeoutMs);
       if (candidate !== requestedModel && workingModelCache.get(cacheKey) !== candidate) {
         console.log(`✅ NVIDIA [${role}] auto-switched from "${requestedModel}" to active model "${candidate}"`);
       }
@@ -176,6 +203,13 @@ async function callNvidia(messages, apiKey, model, retries = 2, maxTokens = 150,
       lastErr = err;
       const status = err.response?.status;
       const isTimeout = err.code === 'ECONNABORTED' || (err.message || '').includes('timeout');
+      if (err.isEmptyContent) {
+        if (workingModelCache.get(cacheKey) === candidate) {
+          workingModelCache.delete(cacheKey);
+        }
+        console.warn(`⚠️ NVIDIA [${role}] returned empty content on "${candidate}" (${err.message}), rotating to next active model...`);
+        continue;
+      }
       if (status === 429 || isTimeout) {
         // Rate limited or timed out on this model — rotate to another active model without blacklisting it
         console.warn(`⚠️ NVIDIA [${role}] ${isTimeout ? 'timeout' : 'rate-limited (429)'} on "${candidate}", rotating to next active model...`);
@@ -198,20 +232,20 @@ async function callNvidia(messages, apiKey, model, retries = 2, maxTokens = 150,
 // ─── AI caller for QUESTION GENERATION (NVIDIA NIM only) ─────────────────────
 async function callAIForQuestion(messages) {
   if (!NVIDIA_KEY) throw new Error('No NVIDIA_API_KEY configured');
-  return callNvidia(messages, NVIDIA_KEY, NVIDIA_MODEL, 1, 150, 'question');
+  return callNvidia(messages, NVIDIA_KEY, NVIDIA_MODEL, 0, 1024, 'question', 15000);
 }
 
 // ─── AI caller for EVALUATION (NVIDIA NIM only) ──────────────────────────────
-async function callAIForEval(messages, _plainPrompt, maxTokens = 500) {
+async function callAIForEval(messages, _plainPrompt, maxTokens = 1500) {
   if (NVIDIA_KEY_2) {
     try {
-      return await callNvidia(messages, NVIDIA_KEY_2, NVIDIA_MODEL_EVAL, 1, maxTokens, 'eval');
+      return await callNvidia(messages, NVIDIA_KEY_2, NVIDIA_MODEL_EVAL, 0, maxTokens, 'eval', 20000);
     } catch (err) {
       console.warn('⚠️ NVIDIA_KEY_2 evaluation failed. Falling back to NVIDIA_KEY:', err.message);
     }
   }
   if (!NVIDIA_KEY) throw new Error('No NVIDIA_API_KEY configured');
-  return callNvidia(messages, NVIDIA_KEY, NVIDIA_MODEL_EVAL, 1, maxTokens, 'eval');
+  return callNvidia(messages, NVIDIA_KEY, NVIDIA_MODEL_EVAL, 0, maxTokens, 'eval', 20000);
 }
 
 // ─── Question Generation ──────────────────────────────────────────────────
@@ -269,9 +303,13 @@ Return ONLY the follow-up question text — no preamble, no numbering, no extra 
   ];
 
   try {
-    const question = await callAIForQuestion(messages, systemMsg);
+    const question = await callAIForQuestion(messages);
+    const cleanedQuestion = typeof question === 'string' ? question.trim() : '';
+    if (!cleanedQuestion) {
+      throw new Error('AI returned an empty question');
+    }
     console.log(`✅ AI generated question #${questionIndex + 1} [${difficulty}]${resumeContext ? ' [resume-tailored]' : ''}`);
-    return { question: question.trim(), questionIndex };
+    return { question: cleanedQuestion, questionIndex };
   } catch (err) {
     console.error('❌ AI question generation failed:', err.response?.data || err.message);
     console.log('⚠️ Falling back to mock question');
@@ -318,6 +356,9 @@ Respond ONLY with this JSON:
 
   try {
     const rawText = await callAIForEval(messages, systemMsg + '\n' + userMsg);
+    if (typeof rawText !== 'string' || !rawText.trim()) {
+      throw new Error('AI returned an empty evaluation response');
+    }
     let parsed;
     try {
       const cleaned = rawText.replace(/```json|```/g, '').trim();
@@ -378,8 +419,11 @@ JSON format:
   ];
 
   try {
-    const maxTokensForAptitude = count > 10 ? 3000 : count > 5 ? 2000 : 1000;
+    const maxTokensForAptitude = count > 10 ? 3000 : count > 5 ? 2000 : 1200;
     const rawText = await callAIForEval(messages, systemMsg, maxTokensForAptitude);
+    if (typeof rawText !== 'string' || !rawText.trim()) {
+      throw new Error('AI returned an empty aptitude response');
+    }
     
     // Robust extraction of JSON array from text
     let cleaned = rawText;
