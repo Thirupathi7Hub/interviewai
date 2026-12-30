@@ -248,12 +248,8 @@ async function callAIForEval(messages, _plainPrompt, maxTokens = 1500) {
   return callNvidia(messages, NVIDIA_KEY, NVIDIA_MODEL_EVAL, 0, maxTokens, 'eval', 20000);
 }
 
-// ─── Question Generation ──────────────────────────────────────────────────
-export async function generateQuestion(type, domain, questionIndex, previousAnswers = [], isFollowUp = false, difficulty = 'intermediate', resumeContext = null) {
-  if (USE_MOCK || !hasRealAI()) {
-    return mockQuestion(type, domain, questionIndex, previousAnswers);
-  }
-
+// ─── Question Generation Helpers ─────────────────────────────────────────
+function buildQuestionPromptContext(difficulty = 'intermediate', previousAnswers = [], resumeContext = null) {
   const difficultyGuide = {
     beginner: 'Ask entry-level questions. Focus on basic syntax, definitions, and simple concepts. Use plain language. Avoid advanced terms.',
     intermediate: 'Ask mid-level questions. Cover problem-solving, design patterns, common pitfalls, and real-world usage scenarios.',
@@ -261,10 +257,9 @@ export async function generateQuestion(type, domain, questionIndex, previousAnsw
   }[difficulty] || 'Ask mid-level questions covering practical usage and problem-solving.';
 
   const contextSummary = previousAnswers.length > 0
-    ? `Previous Q&A history: ${previousAnswers.slice(-2).map(a => `Q: ${a.question} | Answer: ${a.answer} | Score: ${a.score}/100`).join('; ')}`
-    : 'This is the first question.';
+    ? `Previous Q&A history: ${previousAnswers.slice(-4).map(a => `Q: ${a.question} | Answer: ${a.answer} | Score: ${a.score}/100`).join('; ')}`
+    : 'This is the start of the interview.';
 
-  // ── Build resume context block if provided ────────────────────────────────
   let resumeBlock = '';
   if (resumeContext) {
     const { candidateName, skills = [], experienceLines = [], educationLines = [] } = resumeContext;
@@ -276,9 +271,56 @@ ${experienceLines.length ? `- Recent experience: ${experienceLines.slice(0, 2).j
 ${educationLines.length ? `- Education: ${educationLines[0]}` : ''}
 
 Ask about their actual listed skills and project experience. Reference specifics from their background.
-CRITICAL: Your output must be ONLY the question. Never echo this resume data back.
+CRITICAL: Your output must be ONLY the question(s). Never echo this resume data back.
 `;
   }
+
+  return { difficultyGuide, contextSummary, resumeBlock };
+}
+
+function cleanQuestionText(text) {
+  if (typeof text !== 'string') return '';
+  return text.replace(/^\s*(?:Q\d+[:.)\-]\s*|\d+[.)\-]\s*)/i, '').trim();
+}
+
+function parseQuestionArray(rawText) {
+  let cleaned = rawText.replace(/```json|```/gi, '').trim();
+  const firstBracket = cleaned.indexOf('[');
+  const lastBracket = cleaned.lastIndexOf(']');
+  if (firstBracket !== -1 && lastBracket !== -1 && lastBracket > firstBracket) {
+    cleaned = cleaned.substring(firstBracket, lastBracket + 1);
+  }
+  const parsed = JSON.parse(cleaned);
+  if (!Array.isArray(parsed)) throw new Error('Expected JSON array of questions');
+  return parsed.map(cleanQuestionText).filter(Boolean);
+}
+
+async function getUniqueMockQuestions(type, domain, startIndex, count, existingLower = new Set(), previousAnswers = []) {
+  const results = [];
+  for (let offset = 0; offset < 20 && results.length < count; offset++) {
+    const mock = await mockQuestion(type, domain, startIndex + offset, previousAnswers);
+    const text = cleanQuestionText(mock?.question);
+    const key = text.toLowerCase();
+    if (text && !existingLower.has(key)) {
+      existingLower.add(key);
+      results.push(text);
+    }
+  }
+  // Last-resort fill if mock bank is smaller than requested count
+  while (results.length < count) {
+    const mock = await mockQuestion(type, domain, startIndex + results.length, previousAnswers);
+    results.push(cleanQuestionText(mock?.question));
+  }
+  return results;
+}
+
+// ─── Question Generation ──────────────────────────────────────────────────
+export async function generateQuestion(type, domain, questionIndex, previousAnswers = [], isFollowUp = false, difficulty = 'intermediate', resumeContext = null) {
+  if (USE_MOCK || !hasRealAI()) {
+    return mockQuestion(type, domain, questionIndex, previousAnswers);
+  }
+
+  const { difficultyGuide, contextSummary, resumeBlock } = buildQuestionPromptContext(difficulty, previousAnswers, resumeContext);
 
   let systemMsg = `You are a professional technical interviewer. You are conducting a ${type} interview focused on "${domain}" at ${difficulty.toUpperCase()} difficulty.
 ${difficultyGuide}
@@ -314,6 +356,82 @@ Return ONLY the follow-up question text — no preamble, no numbering, no extra 
     console.error('❌ AI question generation failed:', err.response?.data || err.message);
     console.log('⚠️ Falling back to mock question');
     return mockQuestion(type, domain, questionIndex, previousAnswers);
+  }
+}
+
+// ─── Batch Question Generation (2 questions per AI call) ─────────────────
+export async function generateQuestionBatch(type, domain, startIndex, count = 2, previousAnswers = [], difficulty = 'intermediate', resumeContext = null) {
+  const safeCount = Math.max(1, Math.min(count, 4));
+  if (safeCount === 1) {
+    const single = await generateQuestion(type, domain, startIndex, previousAnswers, false, difficulty, resumeContext);
+    return { questions: [single.question] };
+  }
+
+  const askedLower = new Set(
+    previousAnswers
+      .map(a => cleanQuestionText(a?.question).toLowerCase())
+      .filter(Boolean)
+  );
+
+  if (USE_MOCK || !hasRealAI()) {
+    const questions = await getUniqueMockQuestions(type, domain, startIndex, safeCount, new Set(askedLower), previousAnswers);
+    return { questions };
+  }
+
+  const { difficultyGuide, contextSummary, resumeBlock } = buildQuestionPromptContext(difficulty, previousAnswers, resumeContext);
+  const previousList = previousAnswers.map(a => cleanQuestionText(a?.question)).filter(Boolean);
+  const avoidBlock = previousList.length > 0
+    ? `Already asked (DO NOT repeat or rephrase these):\n${previousList.map(q => `- ${q}`).join('\n')}`
+    : '';
+
+  const systemMsg = `You are a professional technical interviewer conducting a ${type} interview focused on "${domain}" at ${difficulty.toUpperCase()} difficulty.
+${difficultyGuide}
+${resumeBlock}
+${contextSummary}
+${avoidBlock}
+Generate exactly ${safeCount} distinct, well-crafted interview questions for question numbers ${startIndex + 1} through ${startIndex + safeCount}.
+Cover different angles/subtopics of "${domain}".
+IMPORTANT: Return ONLY a valid JSON array of exactly ${safeCount} strings — no markdown, no code fences, no numbering, no preamble, no commentary.
+Example: ["First question?", "Second question?"]`;
+
+  const messages = [
+    { role: 'system', content: systemMsg },
+    { role: 'user', content: `Generate ${safeCount} distinct interview questions as a JSON array.` },
+  ];
+
+  try {
+    const rawText = await callAIForQuestion(messages);
+    const parsed = parseQuestionArray(rawText);
+
+    const unique = [];
+    const seenLower = new Set(askedLower);
+    for (const q of parsed) {
+      const key = q.toLowerCase();
+      if (!seenLower.has(key)) {
+        seenLower.add(key);
+        unique.push(q);
+      }
+      if (unique.length >= safeCount) break;
+    }
+
+    if (unique.length === 0) {
+      throw new Error('AI returned no valid questions in batch');
+    }
+
+    console.log(`✅ AI generated ${unique.length}/${safeCount} questions (#${startIndex + 1}–#${startIndex + unique.length}) [${difficulty}]${resumeContext ? ' [resume-tailored]' : ''}`);
+
+    if (unique.length < safeCount) {
+      const filler = await getUniqueMockQuestions(type, domain, startIndex + unique.length, safeCount - unique.length, seenLower, previousAnswers);
+      console.log(`⚠️ Padding remaining ${filler.length} question(s) in batch with mock questions`);
+      return { questions: [...unique, ...filler] };
+    }
+
+    return { questions: unique };
+  } catch (err) {
+    console.error('❌ AI batch question generation failed:', err.response?.data || err.message);
+    console.log(`⚠️ Falling back to ${safeCount} mock questions`);
+    const questions = await getUniqueMockQuestions(type, domain, startIndex, safeCount, new Set(askedLower), previousAnswers);
+    return { questions };
   }
 }
 

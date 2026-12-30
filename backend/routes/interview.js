@@ -1,7 +1,7 @@
 import express from 'express';
 import Interview from '../models/Interview.js';
 import authMiddleware from '../middleware/auth.js';
-import { generateQuestion, evaluateAnswer } from '../services/aiService.js';
+import { generateQuestion, generateQuestionBatch, evaluateAnswer } from '../services/aiService.js';
 
 const router = express.Router();
 
@@ -14,7 +14,16 @@ router.post('/start', authMiddleware, async (req, res) => {
 
     if (resumeContext) console.log(`📄 Resume-based interview starting`);
 
-    const { question } = await generateQuestion(type, domain, 0, [], false, difficulty, resumeContext);
+    // Generate the first 2 questions in a single AI call so Q2 is ready immediately
+    const initialBatchSize = Math.min(2, totalQuestions);
+    const { questions } = await generateQuestionBatch(type, domain, 0, initialBatchSize, [], difficulty, resumeContext);
+
+    const initialQA = questions.map((q, idx) => ({
+      question: q,
+      answer: '',
+      score: 0,
+      ...(idx === 0 ? { _difficulty: difficulty } : {}),
+    }));
 
     const interview = await Interview.create({
       userId: req.user.id,
@@ -23,12 +32,12 @@ router.post('/start', authMiddleware, async (req, res) => {
       totalQuestions,
       status: 'active',
       resumeContext,
-      qa: [{ question, answer: '', score: 0, _difficulty: difficulty }],
+      qa: initialQA,
     });
 
     res.status(201).json({
       interviewId: interview._id,
-      question,
+      question: initialQA[0].question,
       questionIndex: 0,
       totalQuestions,
       difficulty,
@@ -64,7 +73,8 @@ router.post('/answer', authMiddleware, async (req, res) => {
     const difficulty     = interview.qa[0]?._difficulty || 'intermediate';
     const resumeContext  = interview.resumeContext || null;
 
-    // ⚡ Run evaluation + next question generation IN PARALLEL (cuts latency in half)
+    // Reuse prefetched question if already queued; otherwise generate the next 2 in parallel with eval
+    const hasPrefetchedNext = !isLast && Boolean(interview.qa[nextIndex]?.question);
     const parallelTasks = [evaluateAnswer(
       currentQA.question,
       answer,
@@ -73,19 +83,24 @@ router.post('/answer', authMiddleware, async (req, res) => {
       questionIndex
     )];
 
-    if (!isLast) {
-      parallelTasks.push(generateQuestion(
+    if (!isLast && !hasPrefetchedNext) {
+      const remaining = TOTAL_QUESTIONS - nextIndex;
+      const batchSize = Math.min(2, remaining);
+      const historyForBatch = interview.qa.map((item, idx) =>
+        idx === questionIndex ? { ...item, answer } : item
+      );
+      parallelTasks.push(generateQuestionBatch(
         interview.type,
         interview.domain,
         nextIndex,
-        interview.qa,
-        false,         // isFollowUp determined after evaluation — see below
+        batchSize,
+        historyForBatch,
         difficulty,
-        resumeContext  // ← always pass resume context if available
+        resumeContext
       ));
     }
 
-    const [evaluation, nextQResult] = await Promise.all(parallelTasks);
+    const [evaluation, nextBatchResult] = await Promise.all(parallelTasks);
 
     // ── Always update the current Q&A first (fixes last-question data loss) ───
     interview.qa[questionIndex].answer          = answer;
@@ -151,22 +166,31 @@ router.post('/answer', authMiddleware, async (req, res) => {
       });
     }
 
-    // Use pre-generated next question (already ran in parallel)
-    // If score < 60 and not a follow-up yet, regenerate as a follow-up question
+    // Use prefetched or newly batched question (already queued/generated)
+    // If score < 60 and not a follow-up yet, regenerate the immediate next slot as a follow-up
     let isFollowUp = false;
-    let nextQuestion = nextQResult?.question;
+    const prefetchedNext = hasPrefetchedNext ? interview.qa[nextIndex].question : null;
+    const batchedQuestions = nextBatchResult?.questions || [];
+    let nextQuestion = prefetchedNext || batchedQuestions[0];
 
     if (evaluation.score < 60 && !currentQA.isFollowUp && nextIndex < TOTAL_QUESTIONS) {
       isFollowUp = true;
-      // Regenerate as follow-up (short extra call, but gives targeted follow-up)
       const followUp = await generateQuestion(
         interview.type, interview.domain, nextIndex, interview.qa, true, difficulty, resumeContext
       );
       nextQuestion = followUp.question;
     }
 
-    // Append next question slot
-    interview.qa.push({ question: nextQuestion, answer: '', score: 0, isFollowUp });
+    if (hasPrefetchedNext) {
+      interview.qa[nextIndex].question = nextQuestion;
+      if (isFollowUp) interview.qa[nextIndex].isFollowUp = true;
+    } else {
+      interview.qa.push({ question: nextQuestion, answer: '', score: 0, isFollowUp });
+      // Store any extra prefetched question from the batch (up to TOTAL_QUESTIONS)
+      for (let i = 1; i < batchedQuestions.length && interview.qa.length < TOTAL_QUESTIONS; i++) {
+        interview.qa.push({ question: batchedQuestions[i], answer: '', score: 0, isFollowUp: false });
+      }
+    }
     await interview.save();
 
     res.json({
